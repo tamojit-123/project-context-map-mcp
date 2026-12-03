@@ -184,4 +184,35 @@ describe("indexer", () => {
     expect(() => writeAndLog(root, "linked-out/escape.txt", "nope")).toThrow("Refusing to write outside the project root.");
     expect(fs.existsSync(path.join(outsideDir, "escape.txt"))).toBe(false);
   });
+
+  test("captures side-effect imports, deduplicates module paths, avoids Mermaid ID collisions, and applies overrides", () => {
+    const root = createSampleProject();
+    writeFile(root, "src/a-b.js", 'import "./a_b.js";\n');
+    writeFile(root, "src/a_b.js", "export const ok = true;\n");
+    writeFile(
+      root,
+      ".project-map.overrides.json",
+      JSON.stringify({
+        files: { "src/a-b.js": { role: "Custom entrypoint", tags: ["custom"] } },
+        modules: { src: { description: "Core source module" } }
+      })
+    );
+
+    const { projectMap, projectMarkdownPath } = refreshProjectMap(root);
+    const srcModule = projectMap.modules.find((m) => m.name === "src");
+    const abFile = projectMap.files.find((f) => f.path === "src/a-b.js");
+    const projectMd = fs.readFileSync(projectMarkdownPath, "utf8");
+
+    expect(projectMap.topology.edges).toContainEqual({
+      from: "src/a-b.js",
+      to: "src/a_b.js",
+      type: "import"
+    });
+    expect(srcModule.paths).toEqual([...new Set(srcModule.paths)]);
+    expect(srcModule.description).toBe("Core source module");
+    expect(abFile.role).toBe("Custom entrypoint");
+    expect(abFile.tags).toEqual(["custom"]);
+    expect(projectMd).toContain('["src/a-b.js"] --> ');
+    expect(projectMd).toContain('["src/a_b.js"]');
+  });
 });

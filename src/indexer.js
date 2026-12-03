@@ -6,10 +6,11 @@ import {
   MAP_MD_FILE,
   PROJECT_MD_FILE,
   atomicWriteFileSync,
-  firstNonEmptyLine,
+  firstNonEmptyLineFromText,
   isPathInsideProject,
   isTextLikeFile,
   pathExists,
+  readTextCapped,
   readTextIfExists,
   readJsonIfExists,
   relativeProjectPath,
@@ -170,9 +171,9 @@ function inferTags(relativePath) {
   return [...tags];
 }
 
-function buildFileRecord(projectRoot, absolutePath) {
+function buildFileRecord(projectRoot, absolutePath, content = "") {
   const relativePath = relativeProjectPath(projectRoot, absolutePath);
-  const firstLine = firstNonEmptyLine(absolutePath);
+  const firstLine = firstNonEmptyLineFromText(content);
 
   return {
     path: relativePath,
@@ -220,6 +221,7 @@ function extractImportSpecifiers(relativePath, content) {
   if ([".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"].includes(ext)) {
     const importPatterns = [
       /import\s+[^"'`]*?from\s+["'`]([^"'`]+)["'`]/g,
+      /import\s+["'`]([^"'`]+)["'`]/g,
       /import\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/g,
       /require\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/g,
       /export\s+[^"'`]*?from\s+["'`]([^"'`]+)["'`]/g
@@ -246,7 +248,7 @@ function extractImportSpecifiers(relativePath, content) {
   return [...specs];
 }
 
-function buildTopology(projectRoot, files) {
+function buildTopology(projectRoot, files, contentByPath = new Map()) {
   const fileSet = new Set(files.map((file) => file.path));
   const adjacency = new Map(files.map((file) => [file.path, new Set()]));
   const reverse = new Map(files.map((file) => [file.path, new Set()]));
@@ -258,10 +260,10 @@ function buildTopology(projectRoot, files) {
       continue;
     }
 
-    let content = "";
-    try {
-      content = fs.readFileSync(absolutePath, "utf8");
-    } catch {
+    const content = contentByPath.has(file.path)
+      ? contentByPath.get(file.path)
+      : readTextCapped(absolutePath);
+    if (!content) {
       continue;
     }
 
@@ -337,7 +339,7 @@ function buildModuleSummary(files) {
       name: module.name,
       description: `Contains files related to the ${module.name} area of the project.`,
       fileCount: module.fileCount,
-      paths: module.sampleFiles.map((item) => item.split("/").slice(0, 2).join("/")),
+      paths: dedupe(module.sampleFiles.map((item) => item.split("/").slice(0, 2).join("/"))),
       tags: [...module.tags].sort(),
       sampleFiles: module.sampleFiles,
       depends_on: []
@@ -523,6 +525,27 @@ function extractChangeLogSection(existingContent = "") {
   return index >= 0 ? existingContent.slice(index).trim() : `${marker}\n\n- No logged changes yet.`;
 }
 
+function formatMermaidEdges(mermaidEdges) {
+  if (mermaidEdges.length === 0) {
+    return ['  no_topology_edges["No internal topology edges detected"]'];
+  }
+
+  const nodeIds = new Map();
+  const getNodeId = (filePath) => {
+    if (!nodeIds.has(filePath)) {
+      nodeIds.set(filePath, `n${nodeIds.size}`);
+    }
+    return nodeIds.get(filePath);
+  };
+  const escapeLabel = (value) => String(value).replace(/"/g, "&quot;");
+
+  return mermaidEdges.map((edge) => {
+    const fromId = getNodeId(edge.from);
+    const toId = getNodeId(edge.to);
+    return `  ${fromId}["${escapeLabel(edge.from)}"] --> ${toId}["${escapeLabel(edge.to)}"]`;
+  });
+}
+
 function buildProjectContextMarkdown(projectMap, existingContent = "") {
   const mermaidEdges = (projectMap.topology?.edges || []).slice(0, 40);
   const lines = [
@@ -558,9 +581,7 @@ function buildProjectContextMarkdown(projectMap, existingContent = "") {
     "",
     "```mermaid",
     "graph TD",
-    ...(mermaidEdges.length > 0
-      ? mermaidEdges.map((edge) => `  ${edge.from.replace(/[^a-zA-Z0-9_]/g, "_")}["${edge.from}"] --> ${edge.to.replace(/[^a-zA-Z0-9_]/g, "_")}["${edge.to}"]`)
-      : ["  no_topology_edges[\"No internal topology edges detected\"]"]),
+    ...formatMermaidEdges(mermaidEdges),
     "```",
     "",
     extractChangeLogSection(existingContent)
@@ -569,16 +590,52 @@ function buildProjectContextMarkdown(projectMap, existingContent = "") {
   return lines.join("\n");
 }
 
+function applyManualOverrides(projectRoot, files, modules) {
+  const overrides = readJsonIfExists(path.join(projectRoot, ".project-map.overrides.json"));
+  if (!overrides || typeof overrides !== "object") {
+    return;
+  }
+
+  const fileOverrides = overrides.files && typeof overrides.files === "object" ? overrides.files : {};
+  for (const file of files) {
+    const patch = fileOverrides[file.path];
+    if (!patch || typeof patch !== "object") {
+      continue;
+    }
+    if (typeof patch.module === "string") file.module = patch.module;
+    if (typeof patch.role === "string") file.role = patch.role;
+    if (typeof patch.summary === "string") file.summary = patch.summary;
+    if (Array.isArray(patch.tags)) file.tags = dedupe(patch.tags.map(String));
+  }
+
+  const moduleOverrides = overrides.modules && typeof overrides.modules === "object" ? overrides.modules : {};
+  for (const mod of modules) {
+    const patch = moduleOverrides[mod.name];
+    if (patch && typeof patch.description === "string") {
+      mod.description = patch.description;
+    }
+  }
+}
+
 export function buildProjectMap(projectRootInput) {
   const projectRoot = resolveProjectRoot(projectRootInput);
   const absoluteFiles = walkProjectFiles(projectRoot);
-  const files = absoluteFiles.map((filePath) => buildFileRecord(projectRoot, filePath));
+  const contentByPath = new Map();
+  const files = absoluteFiles.map((filePath) => {
+    const relativePath = relativeProjectPath(projectRoot, filePath);
+    const content = isTextLikeFile(filePath) ? readTextCapped(filePath) : "";
+    if (content) {
+      contentByPath.set(relativePath, content);
+    }
+    return buildFileRecord(projectRoot, filePath, content);
+  });
   const git = getRecentGitChanges(projectRoot, 5);
   enrichFileRelations(files, git);
   const modules = buildModuleSummary(files);
+  applyManualOverrides(projectRoot, files, modules);
   const techStack = detectTechStack(projectRoot);
   const projectName = path.basename(projectRoot);
-  const topology = buildTopology(projectRoot, files);
+  const topology = buildTopology(projectRoot, files, contentByPath);
 
   return {
     schemaVersion: 2,
