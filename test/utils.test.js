@@ -5,6 +5,7 @@ import {
   firstNonEmptyLine,
   isPathInsideProject,
   readJsonIfExists,
+  readTextCapped,
   relativeProjectPath,
   tokenize,
   walkProjectFiles,
@@ -96,5 +97,13 @@ describe("utils", () => {
     const badFile = writeFile(root, "broken.json", "{ not: valid json");
 
     expect(readJsonIfExists(badFile)).toBeNull();
+  });
+
+  test("readTextCapped reads at most maxBytes from large files", () => {
+    const root = createTempProject();
+    tempProjects.push(root);
+    const bigFile = writeFile(root, "big.txt", "a".repeat(2048));
+
+    expect(readTextCapped(bigFile, 128)).toHaveLength(128);
   });
 });

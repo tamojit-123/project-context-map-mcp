@@ -181,7 +181,12 @@ export function walkProjectFiles(projectRoot) {
 
   while (queue.length > 0) {
     const current = queue.pop();
-    const entries = fs.readdirSync(current, { withFileTypes: true });
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
 
     for (const entry of entries) {
       const absolutePath = path.join(current, entry.name);
@@ -204,22 +209,46 @@ export function walkProjectFiles(projectRoot) {
   return files.sort((left, right) => left.localeCompare(right));
 }
 
+export function readTextCapped(filePath, maxBytes = 1024 * 1024) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size === 0) {
+      return "";
+    }
+
+    const bytesToRead = Math.min(stat.size, maxBytes);
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buffer = Buffer.allocUnsafe(bytesToRead);
+      const bytesRead = fs.readSync(fd, buffer, 0, bytesToRead, 0);
+      return buffer.subarray(0, bytesRead).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
+
+export function firstNonEmptyLineFromText(content) {
+  if (!content) {
+    return "";
+  }
+
+  const line = content
+    .split(/\r?\n/u)
+    .map((value) => value.trim())
+    .find(Boolean);
+
+  return line || "";
+}
+
 export function firstNonEmptyLine(filePath) {
   if (!isTextLikeFile(filePath)) {
     return "";
   }
 
-  try {
-    const content = fs.readFileSync(filePath, "utf8");
-    const line = content
-      .split(/\r?\n/u)
-      .map((value) => value.trim())
-      .find(Boolean);
-
-    return line || "";
-  } catch {
-    return "";
-  }
+  return firstNonEmptyLineFromText(readTextCapped(filePath, 64 * 1024));
 }
 
 export function tokenize(text) {
