@@ -29,6 +29,28 @@ jobs:
       - name: Authenticate via GitHub OIDC
         run: mcp-publisher login github-oidc
 
+      - name: Verify npm package version is live
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const server = JSON.parse(fs.readFileSync("server.json", "utf8"));
+            const npmPackages = (server.packages || []).filter((p) => p.registryType === "npm");
+            for (const pkg of npmPackages) {
+              const spec = `${pkg.identifier}@${pkg.version}`;
+              try {
+                const resolved = execFileSync("npm", ["view", spec, "version"], { encoding: "utf8" }).trim();
+                if (resolved !== pkg.version) {
+                  throw new Error(`Expected ${pkg.version}, got ${resolved || "empty"}`);
+                }
+                console.log(`Verified ${spec} is published on npm.`);
+              } catch (err) {
+                console.error(`Error: ${spec} is not published on npm yet (staged releases must be approved on npmjs.com before publishing to the MCP Registry).`);
+                process.exit(1);
+              }
+            }
+          '
+
       - name: Validate and publish server.json
         run: |
           npm run mcp:validate

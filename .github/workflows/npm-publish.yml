@@ -6,6 +6,12 @@ name: Node.js Package
 on:
   release:
     types: [created]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref, tag, or SHA to stage on npm (defaults to main)"
+        required: false
+        type: string
   workflow_call:
     inputs:
       ref:
@@ -44,3 +50,11 @@ jobs:
       - run: npm stage publish
         env:
           NODE_AUTH_TOKEN: ${{secrets.npm_token}}
+      - name: Write staging notice
+        if: success()
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          {
+            echo "### npm staged release: \`project-context-map-mcp@${VERSION}\`"
+            echo "Approve/commit the staged release on npmjs.com before running **Publish to MCP Registry**."
+          } >> "$GITHUB_STEP_SUMMARY"
