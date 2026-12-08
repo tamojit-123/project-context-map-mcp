@@ -184,6 +184,14 @@ function buildFileRecord(projectRoot, absolutePath, content = "") {
   };
 }
 
+function isExistingFile(targetPath) {
+  try {
+    return fs.statSync(targetPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function tryResolveImport(fromFile, specifier) {
   const baseDir = path.dirname(fromFile);
   const candidates = [];
@@ -211,7 +219,24 @@ function tryResolveImport(fromFile, specifier) {
     );
   }
 
-  return candidates.find((candidate) => pathExists(candidate)) || null;
+  return candidates.find((candidate) => isExistingFile(candidate)) || null;
+}
+
+function normalizePythonModuleSpecifier(rawModule) {
+  const leadingDotsMatch = rawModule.match(/^(\.+)(.*)$/);
+  if (!leadingDotsMatch) {
+    return rawModule.replace(/\./g, "/");
+  }
+
+  const dotCount = leadingDotsMatch[1].length;
+  const rest = leadingDotsMatch[2].replace(/\./g, "/");
+  const prefix = dotCount === 1 ? "./" : "../".repeat(dotCount - 1);
+
+  if (!rest) {
+    return dotCount === 1 ? "." : prefix.slice(0, -1);
+  }
+
+  return `${prefix}${rest}`;
 }
 
 function extractImportSpecifiers(relativePath, content) {
@@ -237,10 +262,37 @@ function extractImportSpecifiers(relativePath, content) {
   }
 
   if (ext === ".py") {
-    for (const match of content.matchAll(/(?:from\s+([a-zA-Z0-9_./]+)\s+import|import\s+([a-zA-Z0-9_.,\s]+))/g)) {
-      const specifier = match[1] || match[2]?.split(",")[0]?.trim();
-      if (specifier) {
-        specs.add(specifier.replace(/\./g, "/"));
+    for (const rawLine of content.split(/\r?\n/u)) {
+      const line = rawLine.replace(/#.*$/u, "").trim();
+      if (!line) {
+        continue;
+      }
+
+      const fromMatch = line.match(/^from\s+(\.+[a-zA-Z0-9_.]*|[a-zA-Z0-9_.]+)\s+import\s+(.+)$/);
+      if (fromMatch) {
+        const baseSpec = normalizePythonModuleSpecifier(fromMatch[1]);
+        specs.add(baseSpec);
+
+        if (fromMatch[1].startsWith(".") && !fromMatch[1].replace(/\./g, "")) {
+          for (const part of fromMatch[2].split(",")) {
+            const symbol = part.trim().split(/\s+as\s+/u)[0]?.trim();
+            if (symbol && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(symbol)) {
+              const prefix = baseSpec === "." ? "./" : `${baseSpec}/`;
+              specs.add(`${prefix}${symbol}`);
+            }
+          }
+        }
+        continue;
+      }
+
+      const importMatch = line.match(/^import\s+(.+)$/);
+      if (importMatch) {
+        for (const part of importMatch[1].split(",")) {
+          const modName = part.trim().split(/\s+as\s+/u)[0]?.trim();
+          if (modName && /^[a-zA-Z0-9_.]+$/.test(modName)) {
+            specs.add(modName.replace(/\./g, "/"));
+          }
+        }
       }
     }
   }
@@ -267,6 +319,7 @@ function buildTopology(projectRoot, files, contentByPath = new Map()) {
       continue;
     }
 
+    const isPython = path.extname(file.path).toLowerCase() === ".py";
     const specifiers = extractImportSpecifiers(file.path, content);
 
     for (const specifier of specifiers) {
@@ -284,6 +337,18 @@ function buildTopology(projectRoot, files, contentByPath = new Map()) {
         adjacency.get(file.path).add(targetPath);
         reverse.get(targetPath).add(file.path);
         continue;
+      }
+
+      if (isPython) {
+        const rootResolved = tryResolveImport(path.join(projectRoot, "__root__.py"), `./${specifier}`);
+        if (rootResolved) {
+          const targetPath = relativeProjectPath(projectRoot, rootResolved);
+          if (fileSet.has(targetPath)) {
+            adjacency.get(file.path).add(targetPath);
+            reverse.get(targetPath).add(file.path);
+            continue;
+          }
+        }
       }
 
       externalDependencies.set(specifier, (externalDependencies.get(specifier) || 0) + 1);
@@ -311,8 +376,9 @@ function buildTopology(projectRoot, files, contentByPath = new Map()) {
   };
 }
 
-function buildModuleSummary(files) {
+function buildModuleSummary(files, topology = null) {
   const modules = new Map();
+  const fileModuleMap = new Map(files.map((file) => [file.path, file.module]));
 
   for (const file of files) {
     if (!modules.has(file.module)) {
@@ -320,7 +386,8 @@ function buildModuleSummary(files) {
         name: file.module,
         fileCount: 0,
         tags: new Set(),
-        sampleFiles: []
+        sampleFiles: [],
+        dependsOn: new Set()
       });
     }
 
@@ -334,6 +401,14 @@ function buildModuleSummary(files) {
     }
   }
 
+  for (const edge of topology?.edges || []) {
+    const fromModule = fileModuleMap.get(edge.from);
+    const toModule = fileModuleMap.get(edge.to);
+    if (fromModule && toModule && fromModule !== toModule && modules.has(fromModule)) {
+      modules.get(fromModule).dependsOn.add(toModule);
+    }
+  }
+
   return [...modules.values()]
     .map((module) => ({
       name: module.name,
@@ -342,7 +417,7 @@ function buildModuleSummary(files) {
       paths: dedupe(module.sampleFiles.map((item) => item.split("/").slice(0, 2).join("/"))),
       tags: [...module.tags].sort(),
       sampleFiles: module.sampleFiles,
-      depends_on: []
+      depends_on: [...module.dependsOn].sort()
     }))
     .sort((left, right) => right.fileCount - left.fileCount || left.name.localeCompare(right.name));
 }
@@ -563,7 +638,14 @@ function buildProjectContextMarkdown(projectMap, existingContent = "") {
     "",
     "## Key Modules",
     "",
-    ...projectMap.modules.slice(0, 10).map((module) => `- \`${module.name}\`: ${module.fileCount} files`),
+    ...projectMap.modules
+      .slice(0, 10)
+      .map(
+        (module) =>
+          `- \`${module.name}\`: ${module.fileCount} files${
+            module.depends_on?.length ? ` (depends on: ${module.depends_on.join(", ")})` : ""
+          }`
+      ),
     "",
     "## Query Index",
     "",
@@ -590,9 +672,13 @@ function buildProjectContextMarkdown(projectMap, existingContent = "") {
   return lines.join("\n");
 }
 
-function applyManualOverrides(projectRoot, files, modules) {
+function readOverrides(projectRoot) {
   const overrides = readJsonIfExists(path.join(projectRoot, ".project-map.overrides.json"));
-  if (!overrides || typeof overrides !== "object") {
+  return overrides && typeof overrides === "object" ? overrides : null;
+}
+
+function applyFileOverrides(files, overrides) {
+  if (!overrides) {
     return;
   }
 
@@ -606,6 +692,12 @@ function applyManualOverrides(projectRoot, files, modules) {
     if (typeof patch.role === "string") file.role = patch.role;
     if (typeof patch.summary === "string") file.summary = patch.summary;
     if (Array.isArray(patch.tags)) file.tags = dedupe(patch.tags.map(String));
+  }
+}
+
+function applyModuleOverrides(modules, overrides) {
+  if (!overrides) {
+    return;
   }
 
   const moduleOverrides = overrides.modules && typeof overrides.modules === "object" ? overrides.modules : {};
@@ -629,13 +721,15 @@ export function buildProjectMap(projectRootInput) {
     }
     return buildFileRecord(projectRoot, filePath, content);
   });
+  const overrides = readOverrides(projectRoot);
+  applyFileOverrides(files, overrides);
   const git = getRecentGitChanges(projectRoot, 5);
   enrichFileRelations(files, git);
-  const modules = buildModuleSummary(files);
-  applyManualOverrides(projectRoot, files, modules);
   const techStack = detectTechStack(projectRoot);
   const projectName = path.basename(projectRoot);
   const topology = buildTopology(projectRoot, files, contentByPath);
+  const modules = buildModuleSummary(files, topology);
+  applyModuleOverrides(modules, overrides);
 
   return {
     schemaVersion: 2,
