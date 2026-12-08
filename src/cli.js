@@ -1,11 +1,16 @@
 #!/usr/bin/env node
 
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { installGitHooks } from "../scripts/install-git-hooks.js";
 import { refreshMapCli } from "../scripts/refresh-map.js";
 import { buildMcpConfig, writeClaudeSkill, writeMcpConfig } from "./claude.js";
 import { startServer } from "./server.js";
 
-function parseArgs(argv) {
+/**
+ * Parse CLI subcommand and `--key value` / `--flag` options.
+ */
+export function parseArgs(argv = []) {
   const [command = "serve", ...rest] = argv;
   const options = {};
 
@@ -30,8 +35,8 @@ function parseArgs(argv) {
   return { command, options };
 }
 
-function printHelp() {
-  process.stdout.write(`project-context-map-mcp
+function printHelp(stdout = process.stdout) {
+  stdout.write(`project-context-map-mcp
 
 Commands:
   serve [--project-root <path>]
@@ -43,31 +48,36 @@ Commands:
 `);
 }
 
-const { command, options } = parseArgs(process.argv.slice(2));
-const projectRoot = options["project-root"] || process.cwd();
+/**
+ * Execute a CLI command and return an exit code (or null when running stdio server).
+ */
+export async function runCli(argv = process.argv.slice(2), io = {}) {
+  const stdout = io.stdout || process.stdout;
+  const { command, options } = parseArgs(argv);
+  const projectRoot = options["project-root"] || process.cwd();
 
-async function main() {
   if (command === "help" || command === "--help" || command === "-h") {
-    printHelp();
-    process.exit(0);
+    printHelp(stdout);
+    return 0;
   }
 
   if (command === "serve") {
     if (options["project-root"]) {
       process.env.PROJECT_ROOT = projectRoot;
     }
-    await startServer();
-    return;
+    const start = io.startServer || startServer;
+    await start();
+    return null;
   }
 
   if (command === "refresh") {
     refreshMapCli(projectRoot);
-    process.exit(0);
+    return 0;
   }
 
   if (command === "install-hooks") {
     installGitHooks(projectRoot);
-    process.exit(0);
+    return 0;
   }
 
   if (command === "configure-claude") {
@@ -78,7 +88,7 @@ async function main() {
       command: options.command || "project-context-map-mcp"
     });
 
-    process.stdout.write(
+    stdout.write(
       `${JSON.stringify(
         {
           message: "Claude Code skill and .mcp.json created.",
@@ -89,11 +99,11 @@ async function main() {
         2
       )}\n`
     );
-    process.exit(0);
+    return 0;
   }
 
   if (command === "print-mcp-config") {
-    process.stdout.write(
+    stdout.write(
       `${JSON.stringify(
         buildMcpConfig({
           projectRoot: options["project-root"] || ".",
@@ -104,14 +114,32 @@ async function main() {
         2
       )}\n`
     );
-    process.exit(0);
+    return 0;
   }
 
-  printHelp();
-  process.exit(1);
+  printHelp(stdout);
+  return 1;
 }
 
-await main().catch((error) => {
-  process.stderr.write(`${error?.stack || String(error)}\n`);
-  process.exit(1);
-});
+function isExecutedDirectly() {
+  if (!process.argv[1]) {
+    return false;
+  }
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isExecutedDirectly()) {
+  try {
+    const exitCode = await runCli(process.argv.slice(2));
+    if (typeof exitCode === "number") {
+      process.exit(exitCode);
+    }
+  } catch (error) {
+    process.stderr.write(`${error?.stack || String(error)}\n`);
+    process.exit(1);
+  }
+}

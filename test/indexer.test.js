@@ -215,4 +215,74 @@ describe("indexer", () => {
     expect(projectMd).toContain('["src/a-b.js"] --> ');
     expect(projectMd).toContain('["src/a_b.js"]');
   });
+
+  test("extracts Python relative and project-root imports and populates module depends_on", () => {
+    const root = createTempProject();
+    tempProjects.push(root);
+
+    writeFile(root, "requirements.txt", "fastapi==0.115.0\n");
+    writeFile(root, "app/__init__.py", "");
+    writeFile(
+      root,
+      "app/main.py",
+      [
+        "# from .ignored import skip_me",
+        "import json, app.utils as utils",
+        "from . import config",
+        "from .service import run_service",
+        "from ..shared.helpers import format_item"
+      ].join("\n")
+    );
+    writeFile(root, "app/config.py", "DEBUG = True\n");
+    writeFile(root, "app/utils.py", "def ok():\n    return True\n");
+    writeFile(root, "app/service.py", "from .utils import ok\n");
+    writeFile(root, "shared/__init__.py", "");
+    writeFile(root, "shared/helpers.py", "def format_item(x):\n    return str(x)\n");
+
+    const projectMap = buildProjectMap(root);
+
+    expect(projectMap.tech_stack).toContain("python");
+    expect(projectMap.topology.edges).toEqual(
+      expect.arrayContaining([
+        { from: "app/main.py", to: "app/config.py", type: "import" },
+        { from: "app/main.py", to: "app/service.py", type: "import" },
+        { from: "app/main.py", to: "app/utils.py", type: "import" },
+        { from: "app/main.py", to: "shared/helpers.py", type: "import" },
+        { from: "app/service.py", to: "app/utils.py", type: "import" }
+      ])
+    );
+    expect(projectMap.topology.edges).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ to: "app/ignored.py" })])
+    );
+    expect(projectMap.topology.externalDependencies).toEqual([{ name: "json", count: 1 }]);
+
+    const appModule = projectMap.modules.find((mod) => mod.name === "app");
+    expect(appModule.depends_on).toEqual(["shared"]);
+  });
+
+  test("populates module depends_on across JS modules, respects module overrides, and skips generated map files", () => {
+    const root = createSampleProject();
+    writeFile(
+      root,
+      ".project-map.overrides.json",
+      JSON.stringify({
+        files: {
+          "config/app.json": { module: "settings" }
+        }
+      })
+    );
+
+    const first = refreshProjectMap(root);
+    const second = refreshProjectMap(root);
+
+    const srcModule = second.projectMap.modules.find((mod) => mod.name === "src");
+    const settingsModule = second.projectMap.modules.find((mod) => mod.name === "settings");
+
+    expect(srcModule.depends_on).toEqual(["settings"]);
+    expect(settingsModule).toMatchObject({ name: "settings", fileCount: 1 });
+    expect(second.projectMap.stats.totalFiles).toBe(first.projectMap.stats.totalFiles);
+    expect(second.projectMap.files.map((file) => file.path)).not.toContain(".project.md");
+    expect(second.projectMap.files.map((file) => file.path)).not.toContain(".project-map.json");
+    expect(second.projectMap.files.map((file) => file.path)).not.toContain(".project-map.md");
+  });
 });

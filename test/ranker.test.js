@@ -67,4 +67,81 @@ describe("findRelevantFiles", () => {
     expect(result.confidence).toBe(0);
     expect(result.avoidReading).toEqual(["api"]);
   });
+
+  test("does not match unrelated hotspots or recent changes when zero query tokens match", () => {
+    const result = findRelevantFiles(
+      "Update billing invoice export",
+      {
+        files: [
+          {
+            path: "src/auth.js",
+            module: "auth",
+            role: "Business logic service",
+            summary: "Handles login",
+            tags: ["auth"],
+            related_to: []
+          }
+        ],
+        modules: [{ name: "auth" }],
+        hotspots: [{ path: "src/auth.js", count: 5 }],
+        recent_changes: [{ hash: "abc123", files: ["src/auth.js"] }]
+      },
+      5
+    );
+
+    expect(result.matches).toEqual([]);
+    expect(result.confidence).toBe(0);
+  });
+
+  test("ranks source code files above documentation and surfaces direct import neighbors", () => {
+    const result = findRelevantFiles(
+      "project context server",
+      {
+        files: [
+          {
+            path: "README.md",
+            module: "root",
+            role: "Project documentation",
+            summary: "# Project Context Server",
+            tags: [],
+            related_to: [],
+            dependencies: [],
+            used_by: []
+          },
+          {
+            path: "src/server.js",
+            module: "src",
+            role: "Application or tooling source file",
+            summary: "Project context MCP server",
+            tags: [],
+            related_to: [],
+            dependencies: ["src/ranker.js"],
+            used_by: []
+          },
+          {
+            path: "src/ranker.js",
+            module: "src",
+            role: "Application or tooling source file",
+            summary: "Ranks relevant files",
+            tags: [],
+            related_to: [],
+            dependencies: [],
+            used_by: ["src/server.js"]
+          }
+        ],
+        modules: [{ name: "src" }, { name: "root" }],
+        hotspots: [],
+        recent_changes: []
+      },
+      5
+    );
+
+    expect(result.matches[0].path).toBe("src/server.js");
+    const rankerIndex = result.matches.findIndex((item) => item.path === "src/ranker.js");
+    const readmeIndex = result.matches.findIndex((item) => item.path === "README.md");
+    expect(rankerIndex).toBeGreaterThan(0);
+    expect(result.matches[rankerIndex].reasons).toContain("imported by src/server.js");
+    expect(readmeIndex).toBeGreaterThan(0);
+    expect(result.matches[0].score).toBeGreaterThan(result.matches[readmeIndex].score);
+  });
 });

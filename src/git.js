@@ -28,13 +28,23 @@ export function getRecentGitChanges(projectRoot, days = 5) {
     };
   }
 
-  const output = runGit(projectRoot, [
-    "log",
-    `--since=${days} days ago`,
-    "--date=short",
-    "--pretty=format:%x1e%H%x1f%ad%x1f%s%x1f",
-    "--name-only"
-  ]);
+  let output = "";
+  try {
+    output = runGit(projectRoot, [
+      "log",
+      `--since=${days} days ago`,
+      "--date=short",
+      "--pretty=format:%x1e%H%x1f%ad%x1f%s%x1f",
+      "--name-only"
+    ]);
+  } catch {
+    return {
+      isGitRepo: true,
+      days,
+      commits: [],
+      hotspots: []
+    };
+  }
 
   if (!output) {
     return {

@@ -52,4 +52,19 @@ describe("git helpers", () => {
     });
     expect(changes.hotspots).toEqual([{ path: "src/app.js", count: 1 }]);
   });
+
+  test("handles initialized git repository with no commits yet", () => {
+    const root = createTempProject();
+    tempProjects.push(root);
+
+    execFileSync("git", ["init"], { cwd: root, stdio: "ignore" });
+
+    expect(isGitRepository(root)).toBe(true);
+    expect(getRecentGitChanges(root, 5)).toEqual({
+      isGitRepo: true,
+      days: 5,
+      commits: [],
+      hotspots: []
+    });
+  });
 });

@@ -5,6 +5,8 @@ export const MAP_JSON_FILE = ".project-map.json";
 export const MAP_MD_FILE = ".project-map.md";
 export const PROJECT_MD_FILE = ".project.md";
 
+const GENERATED_MAP_FILES = new Set([MAP_JSON_FILE, MAP_MD_FILE, PROJECT_MD_FILE]);
+
 const IGNORED_DIRS = new Set([
   ".git",
   ".idea",
@@ -199,6 +201,10 @@ export function walkProjectFiles(projectRoot) {
       }
 
       if (!entry.isFile()) {
+        continue;
+      }
+
+      if (current === projectRoot && GENERATED_MAP_FILES.has(entry.name)) {
         continue;
       }
 
